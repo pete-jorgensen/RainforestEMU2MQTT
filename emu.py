@@ -14,11 +14,13 @@
 # bytes read from the serial port are decoded to str before XML parsing, and the
 # shebang names python3.
 #
-# One further change: the serial thread's debug copy of each outgoing command to
-# 'static/emu-log.txt' has been REMOVED. It wrote into a directory this project
-# does not ship, and its str.translate(None, ...) call raises TypeError under
-# Python 3 inside a bare `except: pass`, so it never wrote anything. Nothing else
-# in the serial thread changed.
+# Further changes in this copy:
+# - The serial thread does not write a debug copy of each outgoing command to
+#   'static/emu-log.txt' (a directory this project does not ship).
+# - The port opens with a write timeout (write_timeout below), and a command that
+#   times out is dropped with a log message. The serial thread then keeps reading
+#   when the device does not accept a command, for example while it is starting.
+# - write_buffer starts as None, meaning "nothing to send".
 #
 from lxml import etree
 from lxml import objectify
@@ -91,7 +93,7 @@ class emu():
     block = etree.Element('Block')
     crc_16= etree.Element('crc16')
     new_ver= etree.Element('NewVer')
-    write_buffer=''
+    write_buffer=None
     block_string=""
     tag_block=False
     tag=""
@@ -149,6 +151,8 @@ class emu():
     rtscts=0
     dsrdtr=0
     timeout=1
+    # Seconds a command may wait for the device to accept it before it is dropped.
+    write_timeout=5
     bytesize=8
     print_string = True
     read_time = 15
@@ -435,11 +439,11 @@ class emu():
     def create_serial(self):
         try:
             if self.environment =="osx":
-                self.ser = serial.Serial(self.osx_prefix+str(self.port),self.baud_rate,timeout=self.timeout)
+                self.ser = serial.Serial(self.osx_prefix+str(self.port),self.baud_rate,timeout=self.timeout,write_timeout=self.write_timeout)
             elif self.environment == "linux":
-                self.ser = serial.Serial(self.linux_prefix+str(self.port),self.baud_rate,timeout=self.timeout)
+                self.ser = serial.Serial(self.linux_prefix+str(self.port),self.baud_rate,timeout=self.timeout,write_timeout=self.write_timeout)
             else:
-                self.ser = serial.Serial(self.windows_prefix+str(self.port),self.baud_rate,timeout=self.timeout)
+                self.ser = serial.Serial(self.windows_prefix+str(self.port),self.baud_rate,timeout=self.timeout,write_timeout=self.write_timeout)
             self.serial_connected =True
             self.serial_attempt=0
         except:
@@ -472,8 +476,11 @@ class emu():
                         #print(linex)
                         self.serial_reader(linex)
                     if self.write_buffer is not None:
-                        self.ser.write(self.write_buffer)
-                        self.write_history('HOST', self.command_name.text, self.write_buffer, None)
+                        try:
+                            self.ser.write(self.write_buffer)
+                            self.write_history('HOST', self.command_name.text, self.write_buffer, None)
+                        except serial.SerialTimeoutException:
+                            print("EMU did not accept the command within "+str(self.write_timeout)+" s; dropped it")
                         self.write_buffer = None
                         time.sleep(0.1)
         except:

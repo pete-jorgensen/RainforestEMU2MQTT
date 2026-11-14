@@ -17,17 +17,19 @@
 # included as LICENSE-APACHE-2.0. The rest of this file is MIT (see LICENSE), and
 # NOTICE says which parts are which.
 #
-# NOTICE OF MODIFICATION: the portions taken from emu2influx have been MODIFIED here --
-# the InfluxDB writes are replaced by MQTT publishing with Home Assistant topic naming,
-# and the loop is restructured around reconnect handling and a publish pause.
+# NOTICE OF MODIFICATION: the portions taken from emu2influx are modified. This file
+# publishes to MQTT with Home Assistant topic naming in place of InfluxDB writes, and its
+# loop handles reconnects and a publish pause.
 # This script uses the [Emu-Serial-API](https://github.com/rainforestautomation/Emu-Serial-API) by Rainforest Automation, through the vendored emu.py and api_classes.py. See the header of each of those files, and NOTICE.
 
 import logging
+import os
 import paho.mqtt.client as mqtt
 from datetime import datetime, timedelta
 from emu import *
 import signal
 import sys
+import time
 
 mqtt.Client.connected_flag = False
 mqtt.Client.bad_connection_flag = False
@@ -46,11 +48,71 @@ def get_reading(reading, obj):
 def get_price(obj):
     return int(obj.Price, 16) / float(10 ** int(obj.TrailingDigits, 16))
 
+# In steady state the EMU-2 sends InstantaneousDemand about every 15 s and
+# CurrentSummationDelivered every few minutes without being asked. When neither has
+# arrived for REREQUEST_AFTER seconds, ask for them again; when nothing has arrived for
+# EXIT_AFTER seconds, exit non-zero so the service manager restarts the bridge, which
+# reopens the serial port. A restart recovers an EMU-2 or a serial port that came up in a
+# bad state, for example when the host and the EMU-2 power up at the same time.
+REREQUEST_AFTER = 120
+EXIT_AFTER = 600
+
+class Watchdog:
+    """Decides what to do about a quiet EMU-2. Times are time.monotonic() seconds."""
+    REREQUEST = "rerequest"
+    EXIT = "exit"
+
+    def __init__(self, now, rerequest_after=REREQUEST_AFTER, exit_after=EXIT_AFTER):
+        self.rerequest_after = rerequest_after
+        self.exit_after = exit_after
+        self.last_heard = now
+        self.last_asked = now
+
+    def heard(self, now):
+        self.last_heard = now
+
+    def check(self, now):
+        if now - self.last_heard >= self.exit_after:
+            return self.EXIT
+        if (now - self.last_heard >= self.rerequest_after
+                and now - self.last_asked >= self.rerequest_after):
+            self.last_asked = now
+            return self.REREQUEST
+        return None
+
+def data_seen(emuc):
+    # The serial thread replaces these attributes with a new object for every message,
+    # so their identities change exactly when new data has arrived.
+    return (getattr(emuc, "InstantaneousDemand", None),
+            getattr(emuc, "CurrentSummationDelivered", None))
+
+def ask_for_data(emuc, wait=10):
+    # emu holds one pending command at a time (write_buffer), so wait for each to be
+    # sent before queueing the next; a second request set straight after the first
+    # overwrites it unsent.
+    for request in (lambda: emuc.get_instantaneous_demand('Y'),
+                    emuc.get_current_summation_delivered):
+        deadline = time.monotonic() + wait
+        while emuc.write_buffer is not None:
+            if time.monotonic() >= deadline:
+                logging.warning("EMU serial thread has not sent the previous command; not asking again")
+                return
+            time.sleep(0.1)
+        request()
+
+def die(reason):
+    # os._exit, not sys.exit: the serial thread is not a daemon thread, and if it is
+    # the thing that is stuck, sys.exit would wait for it forever.
+    logging.error("%s; exiting so the service manager restarts emu2mqtt", reason)
+    logging.shutdown()
+    sys.stdout.flush()
+    os._exit(1)
+
 def publish_message(mqttc, message):
     # Returns True only if the message was handed to the broker successfully.
-    # We deliberately do NOT call wait_for_publish(): in paho-mqtt 1.4.0 that
-    # call blocks forever if the socket has dropped (e.g. the broker restarts
-    # with Home Assistant), which silently freezes the whole reporting loop.
+    # No wait_for_publish(): in paho-mqtt 1.x it blocks without limit when the
+    # socket has dropped (for example, during a broker restart), and that would
+    # stop the reporting loop.
     if not mqttc.connected_flag:
         logging.warning("Skipping publish to %s, MQTT not connected", message["topic"])
         return False
@@ -77,12 +139,9 @@ def on_mqtt_connect(client, userdata, flags, result):
         logging.info("Connected to MQTT.")
         client.connected_flag = True
         client.bad_connection_flag = False
-        # Announce availability here rather than in the publish loop: the value is
-        # retained, so one publish per connection is enough for any subscriber
-        # (including one that subscribes later), and the Last Will covers the
-        # disconnected case. Publishing it every second only re-sent the same
-        # retained byte string to the broker once a second for the life of the
-        # process.
+        # Availability is announced once per connection: the value is retained, so
+        # a subscriber that arrives later still gets it, and the Last Will covers
+        # the disconnected case.
         client.publish(args.mqtt_topic + "/lwt", "online", int(args.mqtt_qos), True)
     else:
         # A non-zero CONNACK is often transient (e.g. the broker is mid-restart
@@ -106,21 +165,21 @@ def main():
     # anonymous access reject an empty username/password pair.
     if args.mqtt_username:
         mqttc.username_pw_set(args.mqtt_username, args.mqtt_password)
+    # TLS with the system CAs; paho checks the certificate's hostname against
+    # --mqtt_server, so pass the broker's name, not its address.
+    if args.mqtt_tls:
+        mqttc.tls_set()
     # Bounded exponential backoff so reconnects keep trying after a broker/HA
     # restart instead of giving up or hammering the broker.
     mqttc.reconnect_delay_set(min_delay=1, max_delay=60)
     mqttc.connect_async(args.mqtt_server, int(args.mqtt_port), 60)
 
     emuc.start_serial()
-    logging.info("Connected to EMU serial")
-    emuc.get_instantaneous_demand('Y')
-    emuc.get_current_summation_delivered()
-   # emuc.get_price_blocks()
+    logging.info("Started the EMU serial thread on " + args.serial_port)
+    ask_for_data(emuc)
 
-    # ISO-8601 timestamps compare correctly as strings, so seed with "" to mean
-    # "nothing published yet". (Using 0 here forced a str > int comparison that
-    # raised TypeError on every reading and was only masked by the duplicated
-    # "== 0" special cases below.)
+    # ISO-8601 timestamps compare correctly as strings, so "" means "nothing
+    # published yet" and any real timestamp compares greater.
     last_demand = ""
     last_price = ""
     last_reading = ""
@@ -128,18 +187,35 @@ def main():
     mqttc.loop_start()
     logging.info("Connecting to MQTT broker " + args.mqtt_server + ":" + str(args.mqtt_port) + " as " + args.mqtt_client_name)
 
-    while True:
-        # Wait for the (re)connection to come back. paho's loop_start() thread
-        # handles the actual reconnect/backoff; we just pause publishing until
-        # connected_flag flips back to True. We never exit here so the daemon
-        # survives a broker/Home Assistant restart.
-        while not mqttc.connected_flag:
-            logging.debug("Waiting to connect to MQTT...")
-            time.sleep(3)
+    watchdog = Watchdog(time.monotonic())
+    seen = data_seen(emuc)
 
-        #logging.debug("Sleeping for 1 seconds")
+    while True:
         time.sleep(1)
-        #logging.debug("Checking for serial messages")
+
+        # The EMU side is watched whether or not MQTT is connected: a broker outage
+        # is no reason to exit, but a silent EMU is, and it can happen during one.
+        now = time.monotonic()
+        if not emuc.thread_handle.is_alive():
+            die("EMU serial thread has stopped")
+        latest = data_seen(emuc)
+        if any(new is not old for new, old in zip(latest, seen)):
+            watchdog.heard(now)
+            seen = latest
+        action = watchdog.check(now)
+        if action == Watchdog.EXIT:
+            die("No data from the EMU for %d s" % (now - watchdog.last_heard))
+        if action == Watchdog.REREQUEST:
+            logging.warning("No data from the EMU for %d s; asking for it again",
+                            now - watchdog.last_heard)
+            ask_for_data(emuc)
+
+        # paho's loop_start() thread handles the reconnect/backoff; publishing just
+        # pauses until connected_flag flips back to True. Never exit for this, so the
+        # bridge survives a broker/Home Assistant restart.
+        if not mqttc.connected_flag:
+            logging.debug("Waiting to connect to MQTT...")
+            continue
 
         try:
             price_cluster = emuc.PriceCluster
@@ -216,13 +292,19 @@ def parse_args():
     parser.add_argument("--debug", action='store_true', help="enable debug logging", required=False)
     parser.add_argument("--mqtt_client_name", help="MQTT client name", required=False, default='emu2mqtt')
     parser.add_argument("--mqtt_server", help="MQTT broker hostname or address", required=True)
-    parser.add_argument("--mqtt_port", help="MQTT server port", required=False, default=1883)
+    parser.add_argument("--mqtt_port", help="MQTT server port (default 1883, or 8883 with --mqtt_tls)", required=False, default=None)
+    parser.add_argument("--mqtt_tls", action='store_true', help="connect over TLS, verified against the system CAs", required=False)
     parser.add_argument("--mqtt_username", help="MQTT username (omit for an anonymous broker)", required=False, default='')
-    parser.add_argument("--mqtt_password", help="MQTT password (omit for an anonymous broker)", required=False, default='')
+    # The password is read from the MQTT_PASSWORD environment variable by default: a value
+    # on the command line is visible to every local user through ps and /proc/<pid>/cmdline.
+    parser.add_argument("--mqtt_password", help="MQTT password; prefer the MQTT_PASSWORD environment variable", required=False, default=os.environ.get('MQTT_PASSWORD', ''))
     parser.add_argument("--mqtt_topic", help="MQTT root topic", required=False, default='emu2mqtt')
     parser.add_argument("--mqtt_qos", help="MQTT QoS", required=False, default=0)
     parser.add_argument("--serial_port", help="Rainforest EMU-2 serial port, e.g. 'ttyACM0'", required=False, default='ttyACM0')
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.mqtt_port is None:
+        args.mqtt_port = 8883 if args.mqtt_tls else 1883
+    return args
 
 if __name__ == '__main__':
     args = parse_args()

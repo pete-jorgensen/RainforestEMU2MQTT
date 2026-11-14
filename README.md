@@ -5,14 +5,17 @@ in-home display to an MQTT broker. It runs as a small long-lived Python process 
 broker and feeds Home Assistant's energy dashboard with real-time demand and cumulative
 meter readings taken straight from the utility smart meter.
 
-## Upgrading
+## At a glance
 
-`--mqtt_server` is now required and no longer has a default. An invocation that relied on the
-old default must name the broker explicitly.
-
-The availability topic is now published once per connection instead of being re-published
-every second inside the poll loop. Home Assistant sees no difference; anyone who used that
-once-a-second retained publish as a liveness heartbeat should watch the demand topic instead.
+| | |
+| --- | --- |
+| Device | Rainforest Automation EMU-2 (RFA-Z105-2), paired with a utility smart meter |
+| Link to the device | USB serial (CDC-ACM), 115200 baud 8N1, Rainforest XML messages |
+| Output | Plain MQTT topics under `emu2mqtt/` (demand in W, meter readings in kWh, price) |
+| Home Assistant | MQTT sensors declared in YAML (example below); no MQTT discovery |
+| Runs on | Any host with Python 3 that can hold the USB device: Linux (`/dev/ttyACM0`) or Windows (`COM` port) |
+| Entry point | `python3 emu2mqtt.py --mqtt_server <broker>` (flags below) |
+| Licence | MIT, with parts under Apache-2.0 (see [NOTICE](NOTICE)) |
 
 ## The flow
 
@@ -57,6 +60,14 @@ with bounded exponential backoff (1–60 s), publishing pauses while the socket 
 resumes on reconnect, and a reading dropped during an outage is re-sent afterwards because
 the "last published" watermark only advances once the publish is accepted. Restarting the
 broker — or Home Assistant with the Mosquitto add-on — does not need the bridge restarted.
+
+The EMU-2 side is watched too. When no demand or summation reading has arrived for two
+minutes the bridge asks the EMU-2 for them again, and after ten minutes of silence it exits
+with a non-zero status so the service manager restarts it with the serial port reopened —
+which recovers an EMU-2 that came up in a bad state, for example when the host and the
+EMU-2 power up at the same time. Commands are written with a timeout, so an EMU-2 that is
+not accepting them cannot stop the bridge reading. Run it under a supervisor that restarts
+it (`Restart=always` below).
 
 The topics are plain values; there is no MQTT discovery payload, so the sensors are declared
 in Home Assistant by hand (see below).
@@ -151,6 +162,15 @@ consumption and `emu2mqtt/readingr` as the matching return to grid. Both only ev
 (`readingd − readingr`) and falls whenever the premises export, so give it
 `state_class: total` if you declare it at all — `total_increasing` reads a fall as a meter
 reset.
+
+### Upgrading from an earlier version
+
+`--mqtt_server` is now required and no longer has a default. An invocation that relied on the
+old default must name the broker explicitly.
+
+The availability topic is now published once per connection instead of being re-published
+every second inside the poll loop. Home Assistant sees no difference; anyone who used that
+once-a-second retained publish as a liveness heartbeat should watch the demand topic instead.
 
 ## Layout
 

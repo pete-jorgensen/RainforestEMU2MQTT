@@ -10,12 +10,12 @@ This repository contains code under more than one licence. Read this before reus
    project's file unchanged apart from an added attribution header; `emu.py` is that
    project's `emu.py`, MODIFIED here.
 
-   NOTICE OF MODIFICATION for `emu.py`: the module was ported from Python 2 to Python 3
-   (print statements to print() calls, unicode() to str(), map() results wrapped in list(),
-   serial bytes decoded before XML parsing, python3 shebang), and the serial thread's debug
-   copy of each outgoing command to `static/emu-log.txt` was removed — it wrote into a
-   directory this project does not ship and raised TypeError under Python 3 inside a bare
-   `except: pass`, so it never wrote anything. Nothing else in the serial thread changed.
+   NOTICE OF MODIFICATION for `emu.py`: the module is ported from Python 2 to Python 3
+   (print() calls, str() in place of unicode(), map() results wrapped in list(), serial
+   bytes decoded before XML parsing, a python3 shebang). The serial thread does not write a
+   debug copy of outgoing commands to `static/emu-log.txt`. The serial port opens with a
+   write timeout, and a command the device does not accept within it is dropped, so the
+   serial thread keeps reading. `write_buffer` starts as None.
    The reconnect and unattended-running behaviour lives in `emu2mqtt.py`, not here.
 
    ⚠️ The Emu-Serial-API project publishes NO licence — no LICENSE file, no stated terms —
