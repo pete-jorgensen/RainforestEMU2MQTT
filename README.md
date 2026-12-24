@@ -163,15 +163,6 @@ consumption and `emu2mqtt/readingr` as the matching return to grid. Both only ev
 `state_class: total` if you declare it at all — `total_increasing` reads a fall as a meter
 reset.
 
-### Upgrading from an earlier version
-
-`--mqtt_server` is now required and no longer has a default. An invocation that relied on the
-old default must name the broker explicitly.
-
-The availability topic is now published once per connection instead of being re-published
-every second inside the poll loop. Home Assistant sees no difference; anyone who used that
-once-a-second retained publish as a liveness heartbeat should watch the demand topic instead.
-
 ## Layout
 
 | Path | What it is |

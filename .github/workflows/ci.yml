@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: lint and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt ruff
+      # Only the checks that find real faults: syntax errors and undefined names.
+      # emu.py is the vendor's library; some of its unused methods name things it never defines.
+      - run: ruff check --select E9,F63,F7,F82 --extend-exclude emu.py .
+      # The serial-write test uses a pseudo-terminal, so it needs Linux or macOS.
+      - run: python -m unittest discover -s tests -v

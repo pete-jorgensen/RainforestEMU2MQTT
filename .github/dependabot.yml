@@ -1,0 +1,16 @@
+# Weekly update PRs for requirements.txt and for the actions the workflow uses.
+# paho-mqtt is pinned to 1.x on purpose (see requirements.txt), so major updates to it
+# are ignored.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: paho-mqtt
+        update-types: ["version-update:semver-major"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
